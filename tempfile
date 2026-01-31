@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""
+Tiny multithreaded HTTP server with *true* Range-request (resume) support.
+It serves real files from /opt, and falls back to directory listings
+handled by SimpleHTTPRequestHandler when the path is not a file.
+"""
+
+import os, re, sys, argparse
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+# ── Config ────────────────────────────────────────────────────────────────────
+DEFAULT_PORT       = 8080
+DIRECTORY_TO_SERVE = "."
+CHUNK_SIZE         = 16 * 1024                     # 16 KiB
+
+# ── Handler ───────────────────────────────────────────────────────────────────
+class RangeRequestHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kw):
+        super().__init__(*args, directory=DIRECTORY_TO_SERVE, **kw)
+
+    # HEAD and GET share the same logic
+    def do_HEAD(self): self._serve(head_only=True)
+    def do_GET (self): self._serve(head_only=False)
+
+    # ---------------------------------------------------------------- private -
+    def _serve(self, head_only: bool):
+        disk_path = self.translate_path(self.path)        # after security checks
+        if not os.path.isfile(disk_path):
+            # not a file → let the stock handler show listing / 404
+            return super().do_HEAD() if head_only else super().do_GET()
+
+        file_size    = os.path.getsize(disk_path)
+        range_header = self.headers.get("Range")
+
+        # -------------------------- Range requested? --------------------------
+        if range_header:
+            m = re.match(r"bytes=(\d*)-(\d*)", range_header)
+            if m:
+                start_str, end_str = m.groups()
+                # bytes=-X  (last X bytes)
+                if start_str == "" and end_str:
+                    end   = file_size - 1
+                    start = max(file_size - int(end_str), 0)
+                else:
+                    start = int(start_str) if start_str else 0
+                    end   = int(end_str)   if end_str   else file_size - 1
+
+                # Validate range
+                if start > end or start >= file_size:
+                    return self.send_error(416, "Range Not Satisfiable")
+
+                return self._send_file(
+                    disk_path, start, end, file_size,
+                    status=206, head_only=head_only
+                )
+
+            # Malformed Range → ignore and send whole file
+        # ----------------------------------------------------------------------
+
+        # No (valid) Range header → send whole file
+        self._send_file(disk_path, 0, file_size - 1, file_size,
+                        status=200, head_only=head_only)
+
+    def _send_file(self, path, start, end, file_size, *, status, head_only):
+        ctype = self.guess_type(path)
+
+        self.send_response(status)
+        self.send_header("Content-Type",   ctype)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Last-Modified",  self.date_time_string(os.path.getmtime(path)))
+        self.send_header("Accept-Ranges",  "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.end_headers()
+
+        if head_only:                   # HEAD → headers only
+            return
+
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = end - start + 1
+            while remaining:
+                chunk = f.read(min(CHUNK_SIZE, remaining))
+                if not chunk: break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+        if status == 206:
+            print(f"Resumed {self.path} [{start}-{end}]")
+        else:
+            print(f"Sent {self.path} (full)")
+
+    # Clean, stdout logging
+    def log_message(self, fmt, *args):
+        sys.stdout.write("%s - - [%s] %s\n" %
+            (self.address_string(), self.log_date_time_string(), fmt % args))
+
+# ── Bootstrap ────────────────────────────────────────────────────────────────
+def run(port):
+    if not os.path.isdir(DIRECTORY_TO_SERVE):
+        sys.exit(f"Directory {DIRECTORY_TO_SERVE!r} not found")
+
+    httpd = ThreadingHTTPServer(("", port), RangeRequestHandler)
+    print(f"Serving {DIRECTORY_TO_SERVE} at http://localhost:{port} (Ctrl-C to stop)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping…")
+    finally:
+        httpd.server_close()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Tiny HTTP server with Range-request support")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to serve on (default: 8080)")
+    args = parser.parse_args()
+    run(args.port)
